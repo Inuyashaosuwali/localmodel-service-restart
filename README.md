@@ -15,9 +15,26 @@ DSH 插件：本地模型服务的"**先生效后关停**"重启协议，带配�
 
 ## 他人安装指南
 
-### 方式一：GitHub 直装（推荐）
+### 方式一：直装（最简单）
 
-在 DSH profile 的 `package.json` 里：
+**DSH 设置页**（需装有 dsh-plugin-install 类"按包名安装"入口）或 **agent 的 `install_bundle`**，填以下任一 spec：
+
+```
+github:Inuyashaosuwali/localmodel-service-restart
+git+https://github.com/Inuyashaosuwali/localmodel-service-restart.git
+```
+
+装完在 **Plugins** 页确认 `localmodel-service-restart` 行已启用，再到插件 config 里覆盖环境键（见下）。
+
+### 方式二：本地 clone + 目录安装（适合二次开发，link 模式改代码即时生效）
+
+```
+git clone https://github.com/Inuyashaosuwali/localmodel-service-restart.git
+```
+
+然后 **Plugins → 添加插件** 选中该目录。
+
+### 方式三：手改 profile package.json（agent 无 install_bundle 工具时）
 
 ```jsonc
 {
@@ -33,16 +50,6 @@ DSH 插件：本地模型服务的"**先生效后关停**"重启协议，带配�
 ```
 
 然后 `pnpm install`（或 DSH 的插件安装流程）并重启 DSH。
-
-### 方式二：本地 link 开发
-
-```jsonc
-{
-  "dependencies": {
-    "@local/localmodel-service-restart": "link:D:/path/to/localmodel-service-restart"
-  }
-}
-```
 
 ### 配置覆盖（非 Strata 环境示例）
 

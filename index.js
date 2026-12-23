@@ -154,7 +154,9 @@ export function apply(ctx, config) {
 		newServerPattern: config.newServerPattern ?? "python",
 		readyUrl: config.readyUrl ?? "",
 		pythonExe: config.pythonExe ?? "",
-		makeConfigScript: config.makeConfigScript ?? "runtime\\make_config.py"
+		makeConfigScript: config.makeConfigScript ?? "runtime\\make_config.py",
+		// v2.3: 启动器 stdout/stderr 落盘位置（相对 workDir），用于诊断"秒退"死因
+		launchLog: config.launchLog ?? "runtime\\temp\\last-launch.log"
 	};
 	const readyUrl = cfg.readyUrl || `http://127.0.0.1:${cfg.port}/v1/models`;
 	const pyExe = () => cfg.pythonExe || join(cfg.workDir, "runtime", "python", "python.exe");
@@ -243,10 +245,16 @@ export function apply(ctx, config) {
 			const triggerAndWait = async (label) => {
 				const env = { ...process.env };
 				for (const k of cfg.clearEnvVars) delete env[k];
+				const launchLog = join(cfg.workDir, cfg.launchLog);
+				let spawnCmd = cfg.batPath;
 				try {
-					const child = spawn("cmd.exe", ["/c", cfg.batPath], { cwd: cfg.workDir, detached: true, stdio: "ignore", env, windowsHide: true });
+					mkdirSync(dirname(launchLog), { recursive: true });
+					spawnCmd = `"${cfg.batPath}" >> "${launchLog}" 2>&1`;
+				} catch { /* 落盘失败就裸跑 */ }
+				try {
+					const child = spawn("cmd.exe", ["/c", spawnCmd], { cwd: cfg.workDir, detached: true, stdio: "ignore", env, windowsHide: true });
 					child.unref();
-					steps.push(`[${label}] 新服务已触发 (cmd /c 启动.bat)`);
+					steps.push(`[${label}] 新服务已触发 (cmd /c ${cfg.batPath}${cfg.launchLog ? `，输出→${cfg.launchLog}` : ""})`);
 				} catch (e) {
 					steps.push(`[${label}] 触发失败: ${e}`);
 					return false;
@@ -263,6 +271,21 @@ export function apply(ctx, config) {
 					await sleep(Math.min(5000, Math.max(0, leadEnd - Date.now())));
 				}
 				steps.push(`[${label}] 旧服务保持 ${leadSec}s，新 server.py pid=${newServerPid ?? "未检出"}`);
+
+				// v2.3 快速失败：leadSec 窗口内新 server.py 都没出现，说明启动器秒退
+				// （实测：旧服务栈还活着时新 server.py 会在引擎启动前安静退出）。
+				// 此时轮询 readyUrl 整个 readyTimeoutSec 都是白费——杀掉旧服务直接回退重试。
+				if (newServerPid === null) {
+					const killedFast = [];
+					for (const pid of oldPids) {
+						const r = await runPs(`try { Stop-Process -Id ${pid} -Force -ErrorAction Stop; "ok" } catch { "fail: $($_.Exception.Message)" }`, 15000);
+						killedFast.push(`${pid}=${r.out || r.err || "gone"}`);
+					}
+					killedOut = killedFast;
+					steps.push(`[${label}] 新 server.py 秒退（leadSec ${leadSec}s 内未检出），跳过就绪轮询；旧服务已关停: ${killedFast.join(", ") || "无"}`);
+					if (cfg.launchLog) steps.push(`[${label}] 启动器输出见 ${cfg.launchLog}`);
+					return false;
+				}
 
 				const killed = [];
 				for (const pid of oldPids) {

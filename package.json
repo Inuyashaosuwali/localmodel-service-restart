@@ -1,15 +1,26 @@
-{
-  "name": "@local/localmodel-service-restart",
-  "version": "2.2.0",
-  "type": "module",
-  "engines": { "dsh": ">=0.3.0-rc.4" },
-  "exports": {
-    ".": "./index.js",
-    "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
-  },
-  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md"],
-  "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" }
-  }
+﻿{
+    "name":  "@local/localmodel-service-restart",
+    "version":  "2.3.0",
+    "type":  "module",
+    "engines":  {
+                    "dsh":  "\u003e=0.3.0-rc.4"
+                },
+    "exports":  {
+                    ".":  "./index.js",
+                    "./locale/*.json":  "./locale/*.json",
+                    "./icon":  "./icon.svg"
+                },
+    "files":  [
+                  "index.js",
+                  "cordis.patch.yml",
+                  "locale/*.json",
+                  "docs",
+                  "icon.svg",
+                  "README.md"
+              ],
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           }
+            }
 }

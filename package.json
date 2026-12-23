@@ -1,0 +1,16 @@
+{
+  "name": "@local/model2-service-restart",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "dsh": "^0.3.0-rc.4" },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}

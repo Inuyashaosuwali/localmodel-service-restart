@@ -1,0 +1,312 @@
+﻿/**
+ * model2-service-restart — 本地 model2 服务（E:\Strata\model2，端口 8080）的重启协议插件。
+ *
+ * 协议：先触发新服务（旧服务仍存活）→ 保持 leadSec 秒让新服务生效
+ * → 关停旧服务（按启动前快照的 pid 精确杀）→ 轮询 /v1/models 直到新服务接管。
+ *
+ * v2 新增：配置存档/回退。
+ * - 每次重启前自动把 runtime/config.template.json + config.json 存档到 runtime/config-archive/。
+ * - 新服务启动失败（超时未就绪）时，自动回退到最近一份存档配置，重新生成 config.json 并再试一次。
+ * - 回退后仍失败则报告错误日志尾部，不再盲试。
+ * - 支持 --kv 参数直接覆盖（int8/q4_0/k8v4/fp16/fp8），改模板前自动存档。
+ */
+import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+export const inject = ["tools"];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function runPs(script, timeoutMs = 30000) {
+	return new Promise((resolve) => {
+		let child;
+		try {
+			child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+		} catch (e) {
+			resolve({ out: "", err: String(e) });
+			return;
+		}
+		let out = "";
+		let err = "";
+		const timer = setTimeout(() => { try { child.kill(); } catch {} }, timeoutMs);
+		child.stdout.on("data", (d) => { out += d; });
+		child.stderr.on("data", (d) => { err += d; });
+		child.on("close", () => { clearTimeout(timer); resolve({ out: out.trim(), err: err.trim() }); });
+		child.on("error", (e) => { clearTimeout(timer); resolve({ out, err: String(e) }); });
+	});
+}
+
+function snapshotScript(cfg) {
+	const engines = cfg.engineNames.map((n) => `$_.Name -eq '${n.replace(/'/g, "''")}'`).join(" -or ");
+	return [
+		`Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${cfg.serverPattern}*' -or ${engines} } | ForEach-Object { "PROC|$($_.ProcessId)|$($_.Name)|$($_.CreationDate.ToString('o'))" }`,
+		`$own = Get-NetTCPConnection -LocalPort ${cfg.port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique`,
+		`if ($own) { "LISTEN|$($own -join ',')" }`
+	].join("\n");
+}
+
+function parseSnapshot(out) {
+	const procs = [];
+	let listeners = [];
+	for (const line of out.split(/\r?\n/)) {
+		const parts = line.split("|");
+		if (parts[0] === "PROC" && parts.length >= 4) {
+			procs.push({ pid: Number(parts[1]), name: parts[2], created: Date.parse(parts[3]) });
+		} else if (parts[0] === "LISTEN" && parts.length >= 2) {
+			listeners = parts[1].split(",").map((s) => Number(s)).filter((n) => Number.isFinite(n));
+		}
+	}
+	return { procs, listeners };
+}
+
+async function probe(url) {
+	try {
+		const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+		return res.ok;
+	} catch {
+		return false;
+	}
+}
+
+function listArchives(archiveDir) {
+	if (!existsSync(archiveDir)) return [];
+	return readdirSync(archiveDir)
+		.filter((f) => f.endsWith(".template.json") || f.match(/config\.template\.json\.\d{4}-\d{2}-\d{2}/))
+		.map((f) => {
+			const p = join(archiveDir, f);
+			return { path: p, name: f, mtime: statSync(p).mtimeMs };
+		})
+		.sort((a, b) => b.mtime - a.mtime);
+}
+
+function archiveConfigs(workDir) {
+	const runtimeDir = join(workDir, "runtime");
+	const archiveDir = join(runtimeDir, "config-archive");
+	if (!existsSync(archiveDir)) mkdirSync(archiveDir, { recursive: true });
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+	const saved = [];
+	for (const name of ["config.template.json", "config.json", "config-128k.template.json", "config-128k.json"]) {
+		const src = join(runtimeDir, name);
+		if (existsSync(src)) {
+			const dest = join(archiveDir, `${name}.${stamp}`);
+			copyFileSync(src, dest);
+			saved.push(name);
+		}
+	}
+	return { archiveDir, stamp, saved };
+}
+
+function restoreFromArchive(archiveDir, archiveName) {
+	const src = join(archiveDir, archiveName);
+	const dest = join(archiveDir, "..", "config.template.json");
+	if (!existsSync(src)) return false;
+	copyFileSync(src, dest);
+	return true;
+}
+
+function readLogTail(workDir, lines = 30) {
+	const logPath = join(workDir, "terminal", "strata-qwen4-35b-a3b-heretic-q4_k-pure.log");
+	if (!existsSync(logPath)) return "(日志文件不存在)";
+	try {
+		const content = readFileSync(logPath, "utf-8");
+		const all = content.split(/\r?\n/);
+		return all.slice(-lines).join("\n");
+	} catch {
+		return "(日志读取失败)";
+	}
+}
+
+export function apply(ctx, config) {
+	const cfg = {
+		batPath: config.batPath ?? "E:\\Strata\\model2\\启动.bat",
+		workDir: config.workDir ?? "E:\\Strata\\model2",
+		port: config.port ?? 8080,
+		leadSec: config.leadSec ?? 30,
+		readyTimeoutSec: config.readyTimeoutSec ?? 240,
+		serverPattern: config.serverPattern ?? "model2\\terminal\\serve\\server.py",
+		engineNames: config.engineNames ?? ["strata.exe", "strata-vision.exe"]
+	};
+
+	ctx.tools.register({
+		name: "model2_restart",
+		host: "independent",
+		timeoutMs: 600000,
+		description: "Restart the local model2 service (E:\\Strata\\model2) with the take-effect-first protocol + config archive/rollback. Triggers the new service while the old one is still alive, keeps the old service for leadSec seconds, then stops the old service by its pre-start snapshot pids and polls /v1/models. On failure, auto-rolls back to the last archived config.template.json and retries once. Supports --kv override (int8/q4_0/k8v4/fp16/fp8) which archives the template before patching.",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				lead_sec: { type: "number", description: "Seconds to keep the old service alive after the new service is triggered (5-120). Defaults to plugin config leadSec." },
+				ready_timeout_sec: { type: "number", description: "Max seconds to poll the new service until it answers (>=30). Defaults to plugin config readyTimeoutSec." },
+				kv: { type: "string", enum: ["int8", "q4_0", "k8v4", "fp16", "fp8"], description: "Override --kv in config.template.json before restarting. Archives the current template first. Omit to keep current value." },
+				rollback: { type: "boolean", description: "Force rollback to the most recent archived config.template.json and restart, without trying the current config first." }
+			}
+		},
+		guidance: {
+			section: "model2 restart protocol",
+			order: "TOOL_PWSH",
+			text: "To stop or restart the local model2 service (E:\\Strata\\model2, http://127.0.0.1:8080), call model2_restart instead of ad-hoc kill+start commands. It archives configs before every change, triggers the new service first, keeps the old one alive for leadSec seconds, then stops the old service and polls /v1/models. On failure it auto-rolls back to the last archived config and retries. Pass kv=int8 or kv=q4_0 to change KV precision."
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					ready: { type: "boolean" },
+					elapsedSec: { type: "number" },
+					killed: { type: "array", items: { type: "string" } },
+					newServerPid: { type: "number" },
+					listenerPid: { type: "number" },
+					rolledBack: { type: "boolean" },
+					kvUsed: { type: "string" },
+					detail: { type: "string" }
+				},
+				required: ["ready", "elapsedSec", "killed", "detail"]
+			},
+			render: (_args, value) => [{ type: "text", text: value.detail }]
+		},
+		async execute(args, exec) {
+			const leadSec = Number.isFinite(args.lead_sec) && args.lead_sec >= 5 && args.lead_sec <= 120 ? args.lead_sec : cfg.leadSec;
+			const readyTimeoutSec = Number.isFinite(args.ready_timeout_sec) && args.ready_timeout_sec >= 30 ? args.ready_timeout_sec : cfg.readyTimeoutSec;
+			const t0 = Date.now();
+			const steps = [];
+			let rolledBack = false;
+			let kvUsed = args.kv ?? "(current)";
+
+			// 0. 存档当前配置
+			const { archiveDir, stamp, saved } = archiveConfigs(cfg.workDir);
+			steps.push(`[存档] ${saved.join(", ")} -> config-archive/*.${stamp}`);
+
+			// 0b. 如果指定了 --kv，patch 模板
+			if (args.kv) {
+				const tplPath = join(cfg.workDir, "runtime", "config.template.json");
+				if (existsSync(tplPath)) {
+					try {
+						const raw = readFileSync(tplPath, "utf-8");
+						const tpl = JSON.parse(raw);
+						const patchKv = (obj) => {
+							if (Array.isArray(obj)) {
+								for (let i = 0; i < obj.length; i++) {
+									if (obj[i] === "--kv" && i + 1 < obj.length) obj[i + 1] = args.kv;
+									else patchKv(obj[i]);
+								}
+							} else if (obj && typeof obj === "object") {
+								for (const v of Object.values(obj)) patchKv(v);
+							}
+						};
+						patchKv(tpl);
+						writeFileSync(tplPath, JSON.stringify(tpl, null, 1), "utf-8");
+						steps.push(`[kv] config.template.json --kv -> ${args.kv}`);
+						kvUsed = args.kv;
+					} catch (e) {
+						steps.push(`[kv] patch 失败: ${e}`);
+					}
+				}
+			}
+
+			// 1. 快照旧服务进程
+			const before = parseSnapshot((await runPs(snapshotScript(cfg))).out);
+			const oldPids = before.procs.map((p) => p.pid);
+			steps.push(`[快照] 旧进程 [${oldPids.join(", ") || "无"}], 8080 监听 pid [${before.listeners.join(", ") || "无"}]`);
+
+			const triggerAndWait = async (label) => {
+				const env = { ...process.env };
+				delete env.STRATA_API_KEY;
+				try {
+					const child = spawn("cmd.exe", ["/c", cfg.batPath], { cwd: cfg.workDir, detached: true, stdio: "ignore", env, windowsHide: true });
+					child.unref();
+					steps.push(`[${label}] 新服务已触发 (cmd /c 启动.bat)`);
+				} catch (e) {
+					steps.push(`[${label}] 触发失败: ${e}`);
+					return false;
+				}
+
+				const leadEnd = Date.now() + leadSec * 1000;
+				let newServerPid = null;
+				while (Date.now() < leadEnd) {
+					if (newServerPid === null) {
+						const mid = parseSnapshot((await runPs(snapshotScript(cfg), 15000)).out);
+						const newPy = mid.procs.find((p) => p.created >= t0 - 2000 && /python/i.test(p.name));
+						if (newPy) newServerPid = newPy.pid;
+					}
+					await sleep(Math.min(5000, Math.max(0, leadEnd - Date.now())));
+				}
+				steps.push(`[${label}] 旧服务保持 ${leadSec}s，新 server.py pid=${newServerPid ?? "未检出"}`);
+
+				const killed = [];
+				for (const pid of oldPids) {
+					if (newServerPid !== null && pid === newServerPid) continue;
+					const r = await runPs(`try { Stop-Process -Id ${pid} -Force -ErrorAction Stop; "ok" } catch { "fail: $($_.Exception.Message)" }`, 15000);
+					killed.push(`${pid}=${r.out || r.err || "gone"}`);
+				}
+				steps.push(`[${label}] 旧服务已关停: ${killed.join(", ") || "无"}`);
+				await sleep(4000);
+
+				const deadline = Date.now() + readyTimeoutSec * 1000;
+				while (Date.now() < deadline && !exec.signal.aborted) {
+					if (await probe(`http://127.0.0.1:${cfg.port}/v1/models`)) return true;
+					await sleep(5000);
+				}
+				return false;
+			};
+
+			// 2. 第一轮
+			let ready = await triggerAndWait("round1");
+
+			if (!ready && !args.rollback) {
+				steps.push(`[回退] round1 超时 ${readyTimeoutSec}s 未就绪，尝试回退到最近存档配置...`);
+				const archives = listArchives(archiveDir);
+				if (archives.length > 0) {
+					const best = archives.find((a) => !a.name.includes(stamp)) ?? archives[0];
+					if (restoreFromArchive(archiveDir, best.name)) {
+						steps.push(`[回退] 已恢复模板: ${best.name}`);
+						rolledBack = true;
+						kvUsed = "(rolled-back)";
+						const genResult = await runPs(`& "${join(cfg.workDir, "runtime", "python", "python.exe")}" "${join(cfg.workDir, "runtime", "make_config.py")}" 2>&1 | Select-Object -Last 3`, 30000);
+						steps.push(`[回退] make_config: ${genResult.out || genResult.err}`);
+						ready = await triggerAndWait("round2-rollback");
+					} else {
+						steps.push(`[回退] 存档恢复失败: ${best.name}`);
+					}
+				} else {
+					steps.push(`[回退] 无存档可用`);
+				}
+			}
+
+			if (args.rollback && !ready) {
+				const archives = listArchives(archiveDir);
+				const best = archives.find((a) => !a.name.includes(stamp)) ?? archives[0];
+				if (best && restoreFromArchive(archiveDir, best.name)) {
+					steps.push(`[强制回退] 已恢复: ${best.name}`);
+					rolledBack = true;
+					kvUsed = "(forced-rollback)";
+					const genResult = await runPs(`& "${join(cfg.workDir, "runtime", "python", "python.exe")}" "${join(cfg.workDir, "runtime", "make_config.py")}" 2>&1 | Select-Object -Last 3`, 30000);
+					steps.push(`[强制回退] make_config: ${genResult.out || genResult.err}`);
+					ready = await triggerAndWait("rollback-restart");
+				}
+			}
+
+			const elapsedSec = Math.round((Date.now() - t0) / 1000);
+			const after = parseSnapshot((await runPs(snapshotScript(cfg), 15000)).out);
+			const listenerPid = after.listeners[0] ?? null;
+
+			if (ready) {
+				steps.push(`[成功] 服务已接管，${elapsedSec}s 就绪，8080 监听 pid=${listenerPid ?? "?"}，kv=${kvUsed}${rolledBack ? "（回退配置）" : ""}`);
+			} else {
+				steps.push(`[失败] 超时 ${readyTimeoutSec}s 未就绪（8080 监听 pid=${listenerPid ?? "无"}），kv=${kvUsed}${rolledBack ? "（已回退仍失败）" : ""}`);
+				steps.push(`[日志尾部]\n${readLogTail(cfg.workDir, 20)}`);
+			}
+
+			return {
+				ready,
+				elapsedSec,
+				killed: [],
+				newServerPid: undefined,
+				listenerPid: listenerPid ?? undefined,
+				rolledBack,
+				kvUsed,
+				detail: steps.join("\n")
+			};
+		}
+	});
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Model2 service restart",
+    "description": "Restarts the local model2 service (E:\\Strata\\model2, port 8080) with the take-effect-first protocol: trigger the new service while the old one is alive, keep the old service for 30-60 seconds, then stop it by snapshot pids and poll until the new service answers. Exposes the model2_restart tool for every stop or restart during local model tuning.",
+    "detail": "docs/DETAIL.md"
+  }
+}

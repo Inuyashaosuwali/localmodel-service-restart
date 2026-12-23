@@ -1,4 +1,4 @@
-﻿/**
+/**
  * model2-service-restart — 本地 model2 服务（E:\Strata\model2，端口 8080）的重启协议插件。
  *
  * 协议：先触发新服务（旧服务仍存活）→ 保持 leadSec 秒让新服务生效
@@ -6,9 +6,14 @@
  *
  * v2 新增：配置存档/回退。
  * - 每次重启前自动把 runtime/config.template.json + config.json 存档到 runtime/config-archive/。
- * - 新服务启动失败（超时未就绪）时，自动回退到最近一份存档配置，重新生成 config.json 并再试一次。
+ * - 新服务启动失败（超时未就绪）时，自动回退到改动前的存档配置，重新生成 config.json 并再试一次。
  * - 回退后仍失败则报告错误日志尾部，不再盲试。
  * - 支持 --kv 参数直接覆盖（int8/q4_0/k8v4/fp16/fp8），改模板前自动存档。
+ *
+ * v2.1 修复：
+ * - 回退目标优先选本次改动前(step 0)的存档，排除失败轮里 make_config.py 自打的坏配置存档。
+ * - rollback=true 时先恢复旧配置再启动，不再先试当前配置。
+ * - 返回值 killed 为真实杀进程结果（原恒为空数组）。
  */
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
@@ -60,10 +65,17 @@ function parseSnapshot(out) {
 	return { procs, listeners };
 }
 
-async function probe(url) {
+async function probe(url, expectModel) {
 	try {
 		const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
-		return res.ok;
+		if (!res.ok) return false;
+		if (!expectModel) return true;
+		let body;
+		try { body = await res.json(); } catch { return true; }
+		const ids = Array.isArray(body && body.data)
+			? body.data.map((m) => String((m && m.id) || "")).join(" ")
+			: "";
+		return ids.toLowerCase().includes(String(expectModel).toLowerCase());
 	} catch {
 		return false;
 	}
@@ -125,7 +137,8 @@ export function apply(ctx, config) {
 		leadSec: config.leadSec ?? 30,
 		readyTimeoutSec: config.readyTimeoutSec ?? 240,
 		serverPattern: config.serverPattern ?? "model2\\terminal\\serve\\server.py",
-		engineNames: config.engineNames ?? ["strata.exe", "strata-vision.exe"]
+		engineNames: config.engineNames ?? ["strata.exe", "strata-vision.exe"],
+		expectModel: config.expectModel ?? "heretic"
 	};
 
 	ctx.tools.register({
@@ -155,7 +168,6 @@ export function apply(ctx, config) {
 					ready: { type: "boolean" },
 					elapsedSec: { type: "number" },
 					killed: { type: "array", items: { type: "string" } },
-					newServerPid: { type: "number" },
 					listenerPid: { type: "number" },
 					rolledBack: { type: "boolean" },
 					kvUsed: { type: "string" },
@@ -172,6 +184,7 @@ export function apply(ctx, config) {
 			const steps = [];
 			let rolledBack = false;
 			let kvUsed = args.kv ?? "(current)";
+			let killedOut = [];
 
 			// 0. 存档当前配置
 			const { archiveDir, stamp, saved } = archiveConfigs(cfg.workDir);
@@ -239,50 +252,62 @@ export function apply(ctx, config) {
 					const r = await runPs(`try { Stop-Process -Id ${pid} -Force -ErrorAction Stop; "ok" } catch { "fail: $($_.Exception.Message)" }`, 15000);
 					killed.push(`${pid}=${r.out || r.err || "gone"}`);
 				}
+				killedOut = killed;
 				steps.push(`[${label}] 旧服务已关停: ${killed.join(", ") || "无"}`);
 				await sleep(4000);
 
 				const deadline = Date.now() + readyTimeoutSec * 1000;
 				while (Date.now() < deadline && !exec.signal.aborted) {
-					if (await probe(`http://127.0.0.1:${cfg.port}/v1/models`)) return true;
+					if (await probe(`http://127.0.0.1:${cfg.port}/v1/models`, cfg.expectModel)) return true;
 					await sleep(5000);
 				}
 				return false;
 			};
 
-			// 2. 第一轮
-			let ready = await triggerAndWait("round1");
-
-			if (!ready && !args.rollback) {
-				steps.push(`[回退] round1 超时 ${readyTimeoutSec}s 未就绪，尝试回退到最近存档配置...`);
+			// 2. 回滚目标选择：优先用本次改动前(step 0)打的存档——它保证是"已知良好"的旧配置；
+			//    其次用本次执行开始前已存在的最近一份存档。排除失败轮里 make_config.py 自己打的
+			//    存档（mtime 比 step 0 新、内容是刚打补丁的坏配置，v2 原版就是栽在这）。
+			const pickRollbackArchive = () => {
 				const archives = listArchives(archiveDir);
-				if (archives.length > 0) {
-					const best = archives.find((a) => !a.name.includes(stamp)) ?? archives[0];
-					if (restoreFromArchive(archiveDir, best.name)) {
-						steps.push(`[回退] 已恢复模板: ${best.name}`);
-						rolledBack = true;
-						kvUsed = "(rolled-back)";
-						const genResult = await runPs(`& "${join(cfg.workDir, "runtime", "python", "python.exe")}" "${join(cfg.workDir, "runtime", "make_config.py")}" 2>&1 | Select-Object -Last 3`, 30000);
-						steps.push(`[回退] make_config: ${genResult.out || genResult.err}`);
-						ready = await triggerAndWait("round2-rollback");
-					} else {
-						steps.push(`[回退] 存档恢复失败: ${best.name}`);
-					}
+				const preChange = saved.includes("config.template.json") ? `config.template.json.${stamp}` : null;
+				if (preChange && archives.some((a) => a.name === preChange)) return preChange;
+				const prior = archives.filter((a) => a.mtime < t0);
+				if (prior.length > 0) return prior[0].name;
+				return archives.length > 0 ? archives[0].name : null;
+			};
+			const regenConfig = async (label) => {
+				const genResult = await runPs(`& "${join(cfg.workDir, "runtime", "python", "python.exe")}" "${join(cfg.workDir, "runtime", "make_config.py")}" 2>&1 | Select-Object -Last 3`, 30000);
+				steps.push(`[${label}] make_config: ${genResult.out || genResult.err}`);
+			};
+
+			// 2a. 强制回退：先恢复旧配置再启动，不先试当前配置
+			if (args.rollback) {
+				const best = pickRollbackArchive();
+				if (best && restoreFromArchive(archiveDir, best)) {
+					steps.push(`[强制回退] 已恢复: ${best}`);
+					rolledBack = true;
+					kvUsed = "(forced-rollback)";
+					await regenConfig("强制回退");
 				} else {
-					steps.push(`[回退] 无存档可用`);
+					steps.push(`[强制回退] 无存档可恢复，按当前配置启动`);
 				}
 			}
 
-			if (args.rollback && !ready) {
-				const archives = listArchives(archiveDir);
-				const best = archives.find((a) => !a.name.includes(stamp)) ?? archives[0];
-				if (best && restoreFromArchive(archiveDir, best.name)) {
-					steps.push(`[强制回退] 已恢复: ${best.name}`);
+			// 2b. 第一轮
+			let ready = await triggerAndWait("round1");
+
+			// 2c. 自动回退：round1 失败且非强制回退 → 恢复改动前存档，重新生成 config 再试一次
+			if (!ready && !args.rollback) {
+				steps.push(`[回退] round1 超时 ${readyTimeoutSec}s 未就绪，回退到改动前存档...`);
+				const best = pickRollbackArchive();
+				if (best && restoreFromArchive(archiveDir, best)) {
+					steps.push(`[回退] 已恢复模板: ${best}`);
 					rolledBack = true;
-					kvUsed = "(forced-rollback)";
-					const genResult = await runPs(`& "${join(cfg.workDir, "runtime", "python", "python.exe")}" "${join(cfg.workDir, "runtime", "make_config.py")}" 2>&1 | Select-Object -Last 3`, 30000);
-					steps.push(`[强制回退] make_config: ${genResult.out || genResult.err}`);
-					ready = await triggerAndWait("rollback-restart");
+					kvUsed = "(rolled-back)";
+					await regenConfig("回退");
+					ready = await triggerAndWait("round2-rollback");
+				} else {
+					steps.push(`[回退] 无存档可用`);
 				}
 			}
 
@@ -300,9 +325,8 @@ export function apply(ctx, config) {
 			return {
 				ready,
 				elapsedSec,
-				killed: [],
-				newServerPid: undefined,
-				listenerPid: listenerPid ?? undefined,
+				killed: killedOut,
+				listenerPid,
 				rolledBack,
 				kvUsed,
 				detail: steps.join("\n")

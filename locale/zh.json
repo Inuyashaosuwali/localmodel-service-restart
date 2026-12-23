@@ -1,7 +1,7 @@
-﻿{
+{
   "meta": {
-    "title": "Model2 服务重启协议 v2",
-    "description": "以先生效后关停协议重启本地 model2 服务（E:\\Strata\\model2，端口 8080），并带配置存档/回退能力：每次重启前自动存档 config.template.json，失败时自动回退到最近一份可用配置再试。支持 --kv 覆盖（int8/q4_0/k8v4/fp16/fp8）。",
+    "title": "本地模型服务重启协议 v2.1",
+    "description": "以先生效后关停协议重启本地 model2 服务（E:\\Strata\\model2，端口 8080），带配置存档/回退：每次重启前自动存档 config.template.json，失败时回退到改动前的存档配置再试一次。支持 --kv 覆盖（int8/q4_0/k8v4/fp16/fp8）与强制回退。",
     "detail": "docs/DETAIL.md"
   }
 }

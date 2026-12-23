@@ -1,5 +1,5 @@
 /**
- * model2-service-restart — 本地 model2 服务（E:\Strata\model2，端口 8080）的重启协议插件。
+ * localmodel-service-restart — 本地 model2 服务（E:\Strata\model2，端口 8080）的重启协议插件。
  *
  * 协议：先触发新服务（旧服务仍存活）→ 保持 leadSec 秒让新服务生效
  * → 关停旧服务（按启动前快照的 pid 精确杀）→ 轮询 /v1/models 直到新服务接管。
@@ -142,7 +142,7 @@ export function apply(ctx, config) {
 	};
 
 	ctx.tools.register({
-		name: "model2_restart",
+		name: "localmodel_restart",
 		host: "independent",
 		timeoutMs: 600000,
 		description: "Restart the local model2 service (E:\\Strata\\model2) with the take-effect-first protocol + config archive/rollback. Triggers the new service while the old one is still alive, keeps the old service for leadSec seconds, then stops the old service by its pre-start snapshot pids and polls /v1/models. On failure, auto-rolls back to the last archived config.template.json and retries once. Supports --kv override (int8/q4_0/k8v4/fp16/fp8) which archives the template before patching.",
@@ -159,7 +159,7 @@ export function apply(ctx, config) {
 		guidance: {
 			section: "model2 restart protocol",
 			order: "TOOL_PWSH",
-			text: "To stop or restart the local model2 service (E:\\Strata\\model2, http://127.0.0.1:8080), call model2_restart instead of ad-hoc kill+start commands. It archives configs before every change, triggers the new service first, keeps the old one alive for leadSec seconds, then stops the old service and polls /v1/models. On failure it auto-rolls back to the last archived config and retries. Pass kv=int8 or kv=q4_0 to change KV precision."
+			text: "To stop or restart the local model2 service (E:\\Strata\\model2, http://127.0.0.1:8080), call localmodel_restart instead of ad-hoc kill+start commands. It archives configs before every change, triggers the new service first, keeps the old one alive for leadSec seconds, then stops the old service and polls /v1/models. On failure it auto-rolls back to the pre-change archived config and retries. Pass kv=int8 or kv=q4_0 to change KV precision."
 		},
 		output: {
 			schema: {

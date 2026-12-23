@@ -199,9 +199,16 @@ export function apply(ctx, config) {
 		},
 		async execute(args, exec) {
 			const leadSec = Number.isFinite(args.lead_sec) && args.lead_sec >= 5 && args.lead_sec <= 120 ? args.lead_sec : cfg.leadSec;
-			const readyTimeoutSec = Number.isFinite(args.ready_timeout_sec) && args.ready_timeout_sec >= 30 ? args.ready_timeout_sec : cfg.readyTimeoutSec;
+			// v2.3.1 窗口钳制：工具 timeoutMs=600000（600s），完整流程 = round1(leadSec+readyTimeout) + 回退(~30s) + round2(readyTimeout)，
+			// 两轮总时长必须塞进 600s 窗口，否则调用方必收超时报错而插件还在后台跑（12:55 事故：传 ready_timeout_sec=600，
+			// round1 吃满整窗，回退重试变孤儿）。每轮上限 = (600 - leadSec - 30) / 2。
+			const TOOL_WINDOW_SEC = 600;
+			const readyTimeoutCap = Math.max(60, Math.floor((TOOL_WINDOW_SEC - leadSec - 30) / 2));
+			const readyTimeoutReq = Number.isFinite(args.ready_timeout_sec) && args.ready_timeout_sec >= 30 ? args.ready_timeout_sec : cfg.readyTimeoutSec;
+			const readyTimeoutSec = Math.min(readyTimeoutReq, readyTimeoutCap);
 			const t0 = Date.now();
 			const steps = [];
+			if (readyTimeoutSec < readyTimeoutReq) steps.push(`[钳制] ready_timeout_sec ${readyTimeoutReq}s 超出两轮窗口预算，压至 ${readyTimeoutSec}s（600s 工具窗 − leadSec ${leadSec}s − 回退 ~30s，两轮均分）`);
 			let rolledBack = false;
 			let kvUsed = args.kv ?? "(current)";
 			let killedOut = [];

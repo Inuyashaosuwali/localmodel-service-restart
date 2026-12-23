@@ -24,7 +24,7 @@
  */
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+	import { join, dirname } from "node:path";
 
 export const inject = ["tools"];
 
@@ -254,14 +254,23 @@ export function apply(ctx, config) {
 				for (const k of cfg.clearEnvVars) delete env[k];
 				const launchLog = join(cfg.workDir, cfg.launchLog);
 				let spawnCmd = cfg.batPath;
+				let teed = false;
 				try {
-					mkdirSync(dirname(launchLog), { recursive: true });
-					spawnCmd = `"${cfg.batPath}" >> "${launchLog}" 2>&1`;
-				} catch { /* 落盘失败就裸跑 */ }
+					// v2.3.2: 用包装 .cmd 做重定向。直接拼 `"bat" >> "log"` 会被 node 的 Windows
+					// 参数转义弄成 \"bat\" >> \"log\"，cmd 拿到的程序名带字面反斜杠引号 → bat 根本不执行
+					// （13:29 实测）。包装文件内部引号原样保留，cmd /c 只剥外层一对引号，通用于含空格路径。
+					const wrapperPath = join(cfg.workDir, "runtime", "temp", "launch-wrapper.cmd");
+					mkdirSync(dirname(wrapperPath), { recursive: true });
+					writeFileSync(wrapperPath, `@echo off\r\n"${cfg.batPath}" >> "${launchLog}" 2>&1\r\n`, "utf8");
+					spawnCmd = wrapperPath;
+					teed = true;
+				} catch (e) {
+					steps.push(`[落盘失败] ${e && e.message ? e.message : e}，本轮裸跑启动器（无日志）`);
+				}
 				try {
 					const child = spawn("cmd.exe", ["/c", spawnCmd], { cwd: cfg.workDir, detached: true, stdio: "ignore", env, windowsHide: true });
 					child.unref();
-					steps.push(`[${label}] 新服务已触发 (cmd /c ${cfg.batPath}${cfg.launchLog ? `，输出→${cfg.launchLog}` : ""})`);
+					steps.push(`[${label}] 新服务已触发 (cmd /c ${cfg.batPath}${teed ? `，输出→${cfg.launchLog}` : ""})`);
 				} catch (e) {
 					steps.push(`[${label}] 触发失败: ${e}`);
 					return false;

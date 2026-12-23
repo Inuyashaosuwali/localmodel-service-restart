@@ -1,4 +1,4 @@
 - insert:
-    - id: model2-service-restart
-      name: '@local/model2-service-restart'
+    - id: localmodel-service-restart
+      name: '@local/localmodel-service-restart'
       config: {}

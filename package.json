@@ -1,6 +1,6 @@
 {
-  "name": "@local/localmodel-service-restart",
-  "version": "2.3.2",
+  "name": "@local/localmodel-restart",
+  "version": "2.3.5",
   "type": "module",
   "engines": {
     "dsh": ">=0.3.0-rc.4"

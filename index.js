@@ -252,16 +252,37 @@ export function apply(ctx, config) {
 			const triggerAndWait = async (label) => {
 				const env = { ...process.env };
 				for (const k of cfg.clearEnvVars) delete env[k];
-				const launchLog = join(cfg.workDir, cfg.launchLog);
+			const launchLog = join(cfg.workDir, cfg.launchLog);
 				let spawnCmd = cfg.batPath;
 				let teed = false;
 				try {
 					// v2.3.2: 用包装 .cmd 做重定向。直接拼 `"bat" >> "log"` 会被 node 的 Windows
 					// 参数转义弄成 \"bat\" >> \"log\"，cmd 拿到的程序名带字面反斜杠引号 → bat 根本不执行
 					// （13:29 实测）。包装文件内部引号原样保留，cmd /c 只剥外层一对引号，通用于含空格路径。
+					// v2.3.5: wrapper 必须用 GBK(代码页936) 写盘。cmd.exe 默认代码页 936 能正确解码中文
+					// bat 路径并执行；UTF-8+chcp65001 会让 cmd 把路径解码正确（日志里"启动.bat"字样无误）
+					// 但 CreateProcess 执行非 ASCII 路径仍失败（17:41 实测："不是内部或外部命令"）。node 无
+					// 内置 GBK 编码器，借 powershell -EncodedCommand（UTF-16LE base64，中文零损耗）写盘。
 					const wrapperPath = join(cfg.workDir, "runtime", "temp", "launch-wrapper.cmd");
 					mkdirSync(dirname(wrapperPath), { recursive: true });
-					writeFileSync(wrapperPath, `@echo off\r\n"${cfg.batPath}" >> "${launchLog}" 2>&1\r\n`, "utf8");
+					const sq = (s) => `'${String(s).replace(/'/g, "''")}'`;
+					const psWrite = [
+						`$c = '@echo off' + [char]13 + [char]10 + 'set PYTHONUNBUFFERED=1' + [char]13 + [char]10 + '"' + ${sq(cfg.batPath)} + '"' + ' >> ' + '"' + ${sq(launchLog)} + '"' + ' 2>&1' + [char]13 + [char]10`,
+						`[IO.File]::WriteAllText(${sq(wrapperPath)}, $c, [Text.Encoding]::GetEncoding(936))`
+					].join(" ; ");
+					const enc = Buffer.from(psWrite, "utf16le").toString("base64");
+					const wr = await new Promise((resolve) => {
+						let child;
+						try {
+							child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+						} catch (e) { resolve({ err: String(e) }); return; }
+						let err = "";
+						const t = setTimeout(() => { try { child.kill(); } catch {} }, 15000);
+						child.stderr.on("data", (d) => { err += d; });
+						child.on("close", () => { clearTimeout(t); resolve({ err: err.trim() }); });
+						child.on("error", (e) => { clearTimeout(t); resolve({ err: String(e) }); });
+					});
+					if (wr.err) throw new Error(wr.err);
 					spawnCmd = wrapperPath;
 					teed = true;
 				} catch (e) {
@@ -375,7 +396,9 @@ export function apply(ctx, config) {
 
 			const elapsedSec = Math.round((Date.now() - t0) / 1000);
 			const after = parseSnapshot((await runPs(snapshotScript(cfg), 15000)).out);
-			const listenerPid = after.listeners[0] ?? null;
+			// v2.3.4: schema 要求 listenerPid 为 number；无监听时给 0 而不是 null（14:23 实测 null 触发
+			// "value.listenerPid must be a number" 校验错误，整个返回值被吞）。
+			const listenerPid = Number.isFinite(after.listeners[0]) ? after.listeners[0] : 0;
 
 			if (ready) {
 				steps.push(`[成功] 服务已接管，${elapsedSec}s 就绪，${cfg.port} 监听 pid=${listenerPid ?? "?"}，kv=${kvUsed}${rolledBack ? "（回退配置）" : ""}`);

@@ -14,6 +14,13 @@
  * - 回退目标优先选本次改动前(step 0)的存档，排除失败轮里 make_config.py 自打的坏配置存档。
  * - rollback=true 时先恢复旧配置再启动，不再先试当前配置。
  * - 返回值 killed 为真实杀进程结果（原恒为空数组）。
+ *
+ * v2.2 通用化：
+ * - 配置文件名列表(configFiles)、模板名(templateName)、日志相对路径(logRelPath)、
+ *   启动时清除的环境变量(clearEnvVars)、新服务进程匹配(newServerPattern)、
+ *   就绪探测 URL(readyUrl)、python 解释器(pythonExe)、配置生成脚本(makeConfigScript)
+ *   全部可通过插件 config 覆盖；默认值仍是 E:\Strata\model2 那套。
+ * - description/guidance 文本随 workDir/port 动态生成，不再写死 model2。
  */
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
@@ -81,10 +88,10 @@ async function probe(url, expectModel) {
 	}
 }
 
-function listArchives(archiveDir) {
+function listArchives(archiveDir, templateName) {
 	if (!existsSync(archiveDir)) return [];
 	return readdirSync(archiveDir)
-		.filter((f) => f.endsWith(".template.json") || f.match(/config\.template\.json\.\d{4}-\d{2}-\d{2}/))
+		.filter((f) => f.endsWith(".template.json") || f.startsWith(`${templateName}.`))
 		.map((f) => {
 			const p = join(archiveDir, f);
 			return { path: p, name: f, mtime: statSync(p).mtimeMs };
@@ -92,13 +99,13 @@ function listArchives(archiveDir) {
 		.sort((a, b) => b.mtime - a.mtime);
 }
 
-function archiveConfigs(workDir) {
+function archiveConfigs(workDir, configFiles) {
 	const runtimeDir = join(workDir, "runtime");
 	const archiveDir = join(runtimeDir, "config-archive");
 	if (!existsSync(archiveDir)) mkdirSync(archiveDir, { recursive: true });
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 	const saved = [];
-	for (const name of ["config.template.json", "config.json", "config-128k.template.json", "config-128k.json"]) {
+	for (const name of configFiles) {
 		const src = join(runtimeDir, name);
 		if (existsSync(src)) {
 			const dest = join(archiveDir, `${name}.${stamp}`);
@@ -109,16 +116,16 @@ function archiveConfigs(workDir) {
 	return { archiveDir, stamp, saved };
 }
 
-function restoreFromArchive(archiveDir, archiveName) {
+function restoreFromArchive(archiveDir, archiveName, templateName) {
 	const src = join(archiveDir, archiveName);
-	const dest = join(archiveDir, "..", "config.template.json");
+	const dest = join(archiveDir, "..", templateName);
 	if (!existsSync(src)) return false;
 	copyFileSync(src, dest);
 	return true;
 }
 
-function readLogTail(workDir, lines = 30) {
-	const logPath = join(workDir, "terminal", "strata-qwen4-35b-a3b-heretic-q4_k-pure.log");
+function readLogTail(workDir, relPath, lines = 30) {
+	const logPath = join(workDir, relPath);
 	if (!existsSync(logPath)) return "(日志文件不存在)";
 	try {
 		const content = readFileSync(logPath, "utf-8");
@@ -138,14 +145,25 @@ export function apply(ctx, config) {
 		readyTimeoutSec: config.readyTimeoutSec ?? 240,
 		serverPattern: config.serverPattern ?? "model2\\terminal\\serve\\server.py",
 		engineNames: config.engineNames ?? ["strata.exe", "strata-vision.exe"],
-		expectModel: config.expectModel ?? "heretic"
+		expectModel: config.expectModel ?? "heretic",
+		// v2.2 通用化配置键（默认值 = 原作者的 Strata model2 环境）
+		configFiles: config.configFiles ?? ["config.template.json", "config.json", "config-128k.template.json", "config-128k.json"],
+		templateName: config.templateName ?? "config.template.json",
+		logRelPath: config.logRelPath ?? "terminal\\strata-qwen4-35b-a3b-heretic-q4_k-pure.log",
+		clearEnvVars: config.clearEnvVars ?? ["STRATA_API_KEY"],
+		newServerPattern: config.newServerPattern ?? "python",
+		readyUrl: config.readyUrl ?? "",
+		pythonExe: config.pythonExe ?? "",
+		makeConfigScript: config.makeConfigScript ?? "runtime\\make_config.py"
 	};
+	const readyUrl = cfg.readyUrl || `http://127.0.0.1:${cfg.port}/v1/models`;
+	const pyExe = () => cfg.pythonExe || join(cfg.workDir, "runtime", "python", "python.exe");
 
 	ctx.tools.register({
 		name: "localmodel_restart",
 		host: "independent",
 		timeoutMs: 600000,
-		description: "Restart the local model2 service (E:\\Strata\\model2) with the take-effect-first protocol + config archive/rollback. Triggers the new service while the old one is still alive, keeps the old service for leadSec seconds, then stops the old service by its pre-start snapshot pids and polls /v1/models. On failure, auto-rolls back to the last archived config.template.json and retries once. Supports --kv override (int8/q4_0/k8v4/fp16/fp8) which archives the template before patching.",
+		description: `Restart the local model service (${cfg.workDir}, port ${cfg.port}) with the take-effect-first protocol + config archive/rollback. Triggers the new service while the old one is still alive, keeps the old service for leadSec seconds, then stops the old service by its pre-start snapshot pids and polls ${readyUrl}. On failure, auto-rolls back to the last archived ${cfg.templateName} and retries once. Supports --kv override (int8/q4_0/k8v4/fp16/fp8) which archives the template before patching.`,
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -159,7 +177,7 @@ export function apply(ctx, config) {
 		guidance: {
 			section: "model2 restart protocol",
 			order: "TOOL_PWSH",
-			text: "To stop or restart the local model2 service (E:\\Strata\\model2, http://127.0.0.1:8080), call localmodel_restart instead of ad-hoc kill+start commands. It archives configs before every change, triggers the new service first, keeps the old one alive for leadSec seconds, then stops the old service and polls /v1/models. On failure it auto-rolls back to the pre-change archived config and retries. Pass kv=int8 or kv=q4_0 to change KV precision."
+			text: `To stop or restart the local model service (${cfg.workDir}, ${readyUrl}), call localmodel_restart instead of ad-hoc kill+start commands. It archives configs before every change, triggers the new service first, keeps the old one alive for leadSec seconds, then stops the old service and polls ${readyUrl}. On failure it auto-rolls back to the pre-change archived config and retries. Pass kv=int8 or kv=q4_0 to change KV precision.`
 		},
 		output: {
 			schema: {
@@ -187,12 +205,12 @@ export function apply(ctx, config) {
 			let killedOut = [];
 
 			// 0. 存档当前配置
-			const { archiveDir, stamp, saved } = archiveConfigs(cfg.workDir);
+			const { archiveDir, stamp, saved } = archiveConfigs(cfg.workDir, cfg.configFiles);
 			steps.push(`[存档] ${saved.join(", ")} -> config-archive/*.${stamp}`);
 
 			// 0b. 如果指定了 --kv，patch 模板
 			if (args.kv) {
-				const tplPath = join(cfg.workDir, "runtime", "config.template.json");
+				const tplPath = join(cfg.workDir, "runtime", cfg.templateName);
 				if (existsSync(tplPath)) {
 					try {
 						const raw = readFileSync(tplPath, "utf-8");
@@ -220,11 +238,11 @@ export function apply(ctx, config) {
 			// 1. 快照旧服务进程
 			const before = parseSnapshot((await runPs(snapshotScript(cfg))).out);
 			const oldPids = before.procs.map((p) => p.pid);
-			steps.push(`[快照] 旧进程 [${oldPids.join(", ") || "无"}], 8080 监听 pid [${before.listeners.join(", ") || "无"}]`);
+			steps.push(`[快照] 旧进程 [${oldPids.join(", ") || "无"}], ${cfg.port} 监听 pid [${before.listeners.join(", ") || "无"}]`);
 
 			const triggerAndWait = async (label) => {
 				const env = { ...process.env };
-				delete env.STRATA_API_KEY;
+				for (const k of cfg.clearEnvVars) delete env[k];
 				try {
 					const child = spawn("cmd.exe", ["/c", cfg.batPath], { cwd: cfg.workDir, detached: true, stdio: "ignore", env, windowsHide: true });
 					child.unref();
@@ -239,7 +257,7 @@ export function apply(ctx, config) {
 				while (Date.now() < leadEnd) {
 					if (newServerPid === null) {
 						const mid = parseSnapshot((await runPs(snapshotScript(cfg), 15000)).out);
-						const newPy = mid.procs.find((p) => p.created >= t0 - 2000 && /python/i.test(p.name));
+						const newPy = mid.procs.find((p) => p.created >= t0 - 2000 && new RegExp(cfg.newServerPattern, "i").test(p.name));
 						if (newPy) newServerPid = newPy.pid;
 					}
 					await sleep(Math.min(5000, Math.max(0, leadEnd - Date.now())));
@@ -258,7 +276,7 @@ export function apply(ctx, config) {
 
 				const deadline = Date.now() + readyTimeoutSec * 1000;
 				while (Date.now() < deadline && !exec.signal.aborted) {
-					if (await probe(`http://127.0.0.1:${cfg.port}/v1/models`, cfg.expectModel)) return true;
+					if (await probe(readyUrl, cfg.expectModel)) return true;
 					await sleep(5000);
 				}
 				return false;
@@ -268,22 +286,27 @@ export function apply(ctx, config) {
 			//    其次用本次执行开始前已存在的最近一份存档。排除失败轮里 make_config.py 自己打的
 			//    存档（mtime 比 step 0 新、内容是刚打补丁的坏配置，v2 原版就是栽在这）。
 			const pickRollbackArchive = () => {
-				const archives = listArchives(archiveDir);
-				const preChange = saved.includes("config.template.json") ? `config.template.json.${stamp}` : null;
+				const archives = listArchives(archiveDir, cfg.templateName);
+				const preChange = saved.includes(cfg.templateName) ? `${cfg.templateName}.${stamp}` : null;
 				if (preChange && archives.some((a) => a.name === preChange)) return preChange;
 				const prior = archives.filter((a) => a.mtime < t0);
 				if (prior.length > 0) return prior[0].name;
 				return archives.length > 0 ? archives[0].name : null;
 			};
 			const regenConfig = async (label) => {
-				const genResult = await runPs(`& "${join(cfg.workDir, "runtime", "python", "python.exe")}" "${join(cfg.workDir, "runtime", "make_config.py")}" 2>&1 | Select-Object -Last 3`, 30000);
+				const mk = cfg.makeConfigScript ? join(cfg.workDir, cfg.makeConfigScript) : "";
+				if (!mk || !existsSync(mk)) {
+					steps.push(`[${label}] make_config 脚本不存在(${mk || "未配置"})，跳过重新生成`);
+					return;
+				}
+				const genResult = await runPs(`& "${pyExe()}" "${mk}" 2>&1 | Select-Object -Last 3`, 30000);
 				steps.push(`[${label}] make_config: ${genResult.out || genResult.err}`);
 			};
 
 			// 2a. 强制回退：先恢复旧配置再启动，不先试当前配置
 			if (args.rollback) {
 				const best = pickRollbackArchive();
-				if (best && restoreFromArchive(archiveDir, best)) {
+				if (best && restoreFromArchive(archiveDir, best, cfg.templateName)) {
 					steps.push(`[强制回退] 已恢复: ${best}`);
 					rolledBack = true;
 					kvUsed = "(forced-rollback)";
@@ -300,7 +323,7 @@ export function apply(ctx, config) {
 			if (!ready && !args.rollback) {
 				steps.push(`[回退] round1 超时 ${readyTimeoutSec}s 未就绪，回退到改动前存档...`);
 				const best = pickRollbackArchive();
-				if (best && restoreFromArchive(archiveDir, best)) {
+				if (best && restoreFromArchive(archiveDir, best, cfg.templateName)) {
 					steps.push(`[回退] 已恢复模板: ${best}`);
 					rolledBack = true;
 					kvUsed = "(rolled-back)";
@@ -316,10 +339,10 @@ export function apply(ctx, config) {
 			const listenerPid = after.listeners[0] ?? null;
 
 			if (ready) {
-				steps.push(`[成功] 服务已接管，${elapsedSec}s 就绪，8080 监听 pid=${listenerPid ?? "?"}，kv=${kvUsed}${rolledBack ? "（回退配置）" : ""}`);
+				steps.push(`[成功] 服务已接管，${elapsedSec}s 就绪，${cfg.port} 监听 pid=${listenerPid ?? "?"}，kv=${kvUsed}${rolledBack ? "（回退配置）" : ""}`);
 			} else {
-				steps.push(`[失败] 超时 ${readyTimeoutSec}s 未就绪（8080 监听 pid=${listenerPid ?? "无"}），kv=${kvUsed}${rolledBack ? "（已回退仍失败）" : ""}`);
-				steps.push(`[日志尾部]\n${readLogTail(cfg.workDir, 20)}`);
+				steps.push(`[失败] 超时 ${readyTimeoutSec}s 未就绪（${cfg.port} 监听 pid=${listenerPid ?? "无"}），kv=${kvUsed}${rolledBack ? "（已回退仍失败）" : ""}`);
+				steps.push(`[日志尾部]\n${readLogTail(cfg.workDir, cfg.logRelPath, 20)}`);
 			}
 
 			return {
